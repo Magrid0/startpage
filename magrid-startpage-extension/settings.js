@@ -30,6 +30,11 @@ const IMAGE_PREFIX = "wallpaper-image:";
 // opens a tab today. It is a cache, not the store: the picture itself still
 // lives in IndexedDB, and this is rewritten every time it changes.
 const WALLPAPER_CACHE_KEY = "startpage.wallpaper";
+// Which library image that cache was made from. A picture never changes under
+// its id, so a matching id means there is nothing to encode again.
+const WALLPAPER_CACHE_ID_KEY = "startpage.wallpaper.image";
+// The colours, sizes and layout as CSS variables, cached for the same reason.
+const LOOK_CACHE_KEY = "startpage.look";
 
 // There is no bundled wallpaper, so the page ships small and you bring your own
 // picture. With none set the background is a flat colour, and --wallpaper is a
@@ -117,9 +122,10 @@ const DEFAULTS = {
         gradient: "",
     },
 
-    // Looks you saved yourself: the colours, the panel and the background of
-    // the moment you hit save. They travel with the JSON export; the pictures
-    // they point at do not, because those live in IndexedDB.
+    // Looks you saved yourself: everything visual, from the colours and fonts
+    // to the layout and the background, as it was when you hit save. They
+    // travel with the JSON export; the pictures they point at do not, because
+    // those live in IndexedDB.
     presets: [],
 
     widgets: {
@@ -248,14 +254,6 @@ async function storageWrite(value) {
         return;
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(value));
-}
-
-async function storageClear() {
-    if (storageAPI) {
-        await storageAPI.storage.local.remove(SETTINGS_KEY);
-        return;
-    }
-    localStorage.removeItem(SETTINGS_KEY);
 }
 
 // --- IndexedDB, for wallpaper blobs ----------------------------------------
@@ -453,72 +451,6 @@ const asColor = (value, fallback) =>
     pick(value, fallback, (v) => typeof v === "string" && HEX_COLOR.test(v));
 
 /**
- * The page background, which style.css owns and nothing in the menu can
- * change. The readability check below is measured against it, so the two have
- * to agree; a check in the test suite reads the real value back out of the
- * page and fails if they ever drift apart.
- */
-const PAGE_BACKGROUND = "#282828";
-
-/**
- * Below this contrast a colour is not a text colour, it is a way of losing
- * the text. It sits under the shipped palette on purpose: the default link
- * colour is the dimmest thing the extension ships, and a check that rejected
- * it would rewrite the defaults instead of the mistakes.
- */
-const MIN_TEXT_CONTRAST = 2;
-
-const srgbChannel = (value) => {
-    const c = value / 255;
-    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-};
-
-/** The relative luminance of an opaque hex colour, or null if it is not one. */
-function luminance(color) {
-    if (typeof color !== "string" || !HEX_COLOR.test(color)) return null;
-    const hex = color.replace("#", "");
-    const full =
-        hex.length === 3
-            ? hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2]
-            : hex;
-    const r = parseInt(full.slice(0, 2), 16);
-    const g = parseInt(full.slice(2, 4), 16);
-    const b = parseInt(full.slice(4, 6), 16);
-    if ([r, g, b].some((c) => Number.isNaN(c))) return null;
-    return (
-        0.2126 * srgbChannel(r) +
-        0.7152 * srgbChannel(g) +
-        0.0722 * srgbChannel(b)
-    );
-}
-
-/** The WCAG contrast ratio between two opaque colours, or 0 if either is not. */
-function contrast(one, other) {
-    const a = luminance(one);
-    const b = luminance(other);
-    if (a === null || b === null) return 0;
-    const [high, low] = a > b ? [a, b] : [b, a];
-    return (high + 0.05) / (low + 0.05);
-}
-
-/**
- * A colour that is safe to read on the page background, or the fallback.
- *
- * A colour field reports #000000 for every half-typed hex, so a colour can
- * reach the settings that nobody chose. Once it is stored it is not a flash,
- * it is every tab from then on, and there is nothing on the page to say so.
- * Here it is treated as what it is: bad input, and bad input goes back to the
- * default, which is the same rule every other invalid value follows.
- */
-const asReadableColor = (value, fallback) => {
-    const color = asColor(value, "");
-    if (!color) return fallback;
-    return contrast(color, PAGE_BACKGROUND) >= MIN_TEXT_CONTRAST
-        ? color
-        : fallback;
-};
-
-/**
  * Accepts a number, or a numeric string, inside the allowed range. Out of range
  * values fall back to the default rather than being clamped: every other
  * invalid value does the same, so "bad input, back to default" is one rule.
@@ -570,16 +502,34 @@ const asNullableNumber = (value, fallback, min, max) =>
         ? null
         : asNumber(value, fallback, min, max);
 
+/**
+ * Hosts on your own network or machine: a bare name such as "localhost", a
+ * .local or .localhost name, or a private IPv4 address. They rarely have a
+ * certificate, so they get http:// where everything else gets https://.
+ */
+const LOCAL_HOST =
+    /^(?:[^.:/?#]+|[^:/?#]+\.(?:local|localhost)|(?:127|10)(?:\.\d+){3}|192\.168(?:\.\d+){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d+){2})(?=[:/?#]|$)/i;
+
+/**
+ * An address with a scheme in front, adding one if it was typed without. The
+ * part before a colon is only a scheme if no port follows it: "localhost:8080"
+ * is a host and a port.
+ */
+function withScheme(value) {
+    const text = value.trim();
+    const hasScheme =
+        /^[a-z][a-z0-9+.-]*:/i.test(text) &&
+        !/^[a-z0-9.-]+:\d+(?:[/?#]|$)/i.test(text);
+    if (!text || hasScheme) return text;
+    const bare = text.replace(/^\/+/, "");
+    return `${LOCAL_HOST.test(bare) ? "http" : "https"}://${bare}`;
+}
+
 /** Accepts http(s) URLs, and normalises "example.com" to a real URL. */
 function normalizeUrl(value) {
-    if (typeof value !== "string") return "";
-    const trimmed = value.trim();
-    if (!trimmed) return "";
-    const withProtocol = /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-        ? trimmed
-        : `https://${trimmed}`;
+    if (typeof value !== "string" || !value.trim()) return "";
     try {
-        const url = new URL(withProtocol);
+        const url = new URL(withScheme(value));
         if (url.protocol !== "http:" && url.protocol !== "https:") return "";
         return url.href;
     } catch {
@@ -652,20 +602,18 @@ function sanitizeWallpaper(input) {
 function sanitizeTheme(source) {
     const theme = isPlainObject(source) ? source : {};
     return {
-        // Every one of these carries text on the page background, so each one
-        // has to be readable against it, not merely a valid hex.
-        colorFg: asReadableColor(theme.colorFg, DEFAULTS.theme.colorFg),
-        colorTitle: asReadableColor(theme.colorTitle, DEFAULTS.theme.colorTitle),
-        colorLink: asReadableColor(theme.colorLink, DEFAULTS.theme.colorLink),
-        colorLinkHover: asReadableColor(
+        colorFg: asColor(theme.colorFg, DEFAULTS.theme.colorFg),
+        colorTitle: asColor(theme.colorTitle, DEFAULTS.theme.colorTitle),
+        colorLink: asColor(theme.colorLink, DEFAULTS.theme.colorLink),
+        colorLinkHover: asColor(
             theme.colorLinkHover,
             DEFAULTS.theme.colorLinkHover,
         ),
-        colorLinkVisited: asReadableColor(
+        colorLinkVisited: asColor(
             theme.colorLinkVisited,
             DEFAULTS.theme.colorLinkVisited,
         ),
-        colorWidget: asReadableColor(theme.colorWidget, DEFAULTS.theme.colorWidget),
+        colorWidget: asColor(theme.colorWidget, DEFAULTS.theme.colorWidget),
         fontFamily: asString(theme.fontFamily, DEFAULTS.theme.fontFamily),
         sizeLinks: asNumber(theme.sizeLinks, 16, 8, 48),
         sizeTitle: asNumber(theme.sizeTitle, 20, 8, 64),
@@ -772,6 +720,18 @@ function sanitize(input) {
     };
 }
 
+/**
+ * Whether parsed JSON is a settings file at all. `sanitize` turns anything into
+ * valid settings, so without this an unrelated file imports as "all defaults".
+ */
+const looksLikeSettings = (value) =>
+    isPlainObject(value) &&
+    (Array.isArray(value.bookmarks) ||
+        Array.isArray(value.presets) ||
+        ["theme", "panel", "layout", "wallpaper", "widgets"].some((key) =>
+            isPlainObject(value[key]),
+        ));
+
 // --- applying settings to the page -----------------------------------------
 
 const Settings = (() => {
@@ -782,9 +742,13 @@ const Settings = (() => {
     let wallpaperObjectUrl = null;
     let wallpaperObjectImage = "";
     let ready;
+    // "loading" until the stored settings have been read, then "loaded", or
+    // "failed" if they could not be. Until they are loaded, `state` is only the
+    // defaults, and saving a change on top of those would erase the real ones.
+    let status = "loading";
     // Told about every write this tab makes, so the storage listener can pick
     // its own echo out from a change made by another tab. Only set when that
-    // listener is in use.
+    // listener is in use. Returns a function that forgets the write again.
     let onWrite = null;
 
     /**
@@ -810,20 +774,30 @@ const Settings = (() => {
      * The read is fire-and-forget: if it does not land in time, the picture
      * still arrives the ordinary way, one frame later. Nothing depends on it.
      */
-    function cacheWallpaper(blob) {
+    function cacheWallpaper(blob, image) {
         try {
+            if (localStorage.getItem(WALLPAPER_CACHE_ID_KEY) === image) return;
             const reader = new FileReader();
             reader.onload = () => {
+                // The wallpaper may have changed while this one was encoding.
+                if (state.wallpaper.image !== image) return;
                 try {
                     localStorage.setItem(WALLPAPER_CACHE_KEY, cssUrl(reader.result));
                 } catch {
-                    // Too big for localStorage, or storage is blocked: the cache
-                    // is a nicety, so there is nothing to recover from.
+                    // Too big for localStorage. Whatever is cached is an older
+                    // picture, so it goes; the id below is still kept, so the
+                    // next tab does not encode this one only to fail again.
+                    clearWallpaperCache();
+                }
+                try {
+                    localStorage.setItem(WALLPAPER_CACHE_ID_KEY, image);
+                } catch {
+                    // Storage is blocked: the next tab just tries again.
                 }
             };
             reader.readAsDataURL(blob);
         } catch {
-            // No FileReader: nothing cached, nothing lost.
+            // No localStorage: nothing cached, nothing lost.
         }
     }
 
@@ -831,6 +805,7 @@ const Settings = (() => {
     function clearWallpaperCache() {
         try {
             localStorage.removeItem(WALLPAPER_CACHE_KEY);
+            localStorage.removeItem(WALLPAPER_CACHE_ID_KEY);
         } catch {
             // Storage is blocked: nothing to clear.
         }
@@ -864,7 +839,7 @@ const Settings = (() => {
             if (wallpaperObjectUrl) URL.revokeObjectURL(wallpaperObjectUrl);
             wallpaperObjectImage = image;
             wallpaperObjectUrl = URL.createObjectURL(blob);
-            cacheWallpaper(blob);
+            cacheWallpaper(blob, image);
             return cssUrl(wallpaperObjectUrl);
         } catch (error) {
             console.error("Could not read the stored wallpaper:", error);
@@ -885,42 +860,53 @@ const Settings = (() => {
         }
     }
 
+    /** Keeps the look where boot.js can put it on screen before first paint. */
+    function cacheLook(look) {
+        // Defaults shown because the settings could not be read are not the look.
+        if (status !== "loaded") return;
+        try {
+            const text = JSON.stringify(look);
+            if (localStorage.getItem(LOOK_CACHE_KEY) !== text) {
+                localStorage.setItem(LOOK_CACHE_KEY, text);
+            }
+        } catch {
+            // No localStorage: the look arrives a frame later, as it used to.
+        }
+    }
+
     function applyTheme() {
-        const { theme } = state;
-        setVar("--color-fg", theme.colorFg);
-        setVar("--color-title", theme.colorTitle);
-        setVar("--color-link", theme.colorLink);
-        setVar("--color-link-visited", theme.colorLinkVisited);
-        setVar("--color-link-hover", theme.colorLinkHover);
-        setVar("--color-widget", theme.colorWidget);
-        setVar("--font-family", theme.fontFamily);
-        setVar("--size-links", `${theme.sizeLinks}px`);
-        setVar("--size-title", `${theme.sizeTitle}px`);
-        setVar("--size-greeting", `${theme.sizeGreeting}px`);
-        setVar("--panel-opacity", String(state.panel.opacity));
-        setVar("--panel-blur", `${state.panel.blur}px`);
-        setVar("--wallpaper-dim", String(state.wallpaperDim));
-        setVar("--layout-gap", `${state.layout.gap}px`);
-        setVar("--layout-radius", `${state.layout.radius}px`);
-        // Zero keeps the 180px category width that ships as the default in
-        // style.css; the column count above is built from this same variable.
-        const categoryWidth =
-            state.layout.categoryWidth > 0
-                ? `${state.layout.categoryWidth}px`
-                : "180px";
-        setVar("--category-width", categoryWidth);
-        // Zero columns means as many as fit, which is no maximum at all.
-        setVar(
-            "--layout-columns",
-            state.layout.columns > 0
-                ? `calc(${state.layout.columns} * (var(--category-width) + var(--layout-gap)) - var(--layout-gap))`
-                : "none",
-        );
-        // Zero width lets the panel shrink to whatever the bookmarks need.
-        setVar(
-            "--layout-panel-width",
-            state.layout.panelWidth > 0 ? `${state.layout.panelWidth}px` : "fit-content",
-        );
+        const { theme, panel, layout } = state;
+        const look = {
+            "--color-fg": theme.colorFg,
+            "--color-title": theme.colorTitle,
+            "--color-link": theme.colorLink,
+            "--color-link-visited": theme.colorLinkVisited,
+            "--color-link-hover": theme.colorLinkHover,
+            "--color-widget": theme.colorWidget,
+            "--font-family": theme.fontFamily,
+            "--size-links": `${theme.sizeLinks}px`,
+            "--size-title": `${theme.sizeTitle}px`,
+            "--size-greeting": `${theme.sizeGreeting}px`,
+            "--panel-opacity": String(panel.opacity),
+            "--panel-blur": `${panel.blur}px`,
+            "--wallpaper-dim": String(state.wallpaperDim),
+            "--layout-gap": `${layout.gap}px`,
+            "--layout-radius": `${layout.radius}px`,
+            // Zero keeps the 180px category width that ships as the default in
+            // style.css; the column count below is built from this same variable.
+            "--category-width":
+                layout.categoryWidth > 0 ? `${layout.categoryWidth}px` : "180px",
+            // Zero columns means as many as fit, which is no maximum at all.
+            "--layout-columns":
+                layout.columns > 0
+                    ? `calc(${layout.columns} * (var(--category-width) + var(--layout-gap)) - var(--layout-gap))`
+                    : "none",
+            // Zero width lets the panel shrink to whatever the bookmarks need.
+            "--layout-panel-width":
+                layout.panelWidth > 0 ? `${layout.panelWidth}px` : "fit-content",
+        };
+        for (const [name, value] of Object.entries(look)) setVar(name, value);
+        cacheLook(look);
     }
 
     function notify() {
@@ -1000,14 +986,46 @@ const Settings = (() => {
         for (const id of pending) await collectImage(id);
     }
 
-    /** The one way this module changes the settings: merge, save, apply, tell. */
-    async function commit(patch) {
-        state = sanitize(merge(state, patch));
-        onWrite?.(state);
-        await storageWrite(state);
+    /** Refuses to go on when the settings on disk could not be read. */
+    async function ensureLoaded() {
+        if (status === "loading") await ready;
+        if (status === "failed") {
+            throw new Error(
+                "Your saved settings could not be read, so nothing was changed. Reload the page and try again.",
+            );
+        }
+    }
+
+    /**
+     * Replaces the settings: save, apply, tell. A write that fails puts the old
+     * settings back, so the page never holds something that was not saved.
+     */
+    async function save(next) {
+        const before = state;
+        state = next;
+        const forget = onWrite?.(next);
+        try {
+            await storageWrite(next);
+        } catch (error) {
+            forget?.();
+            if (state === next) state = before;
+            throw error;
+        }
+        // Whatever could not be read has now been replaced on purpose.
+        status = "loaded";
         await apply();
         notify();
         return state;
+    }
+
+    /**
+     * Merges a patch into the settings and saves them. Once the settings are
+     * loaded the new state is in place before this first waits for anything,
+     * which callers that redraw straight away rely on.
+     */
+    async function commit(patch) {
+        if (status !== "loaded") await ensureLoaded();
+        return save(sanitize(merge(state, patch)));
     }
 
     async function apply() {
@@ -1045,17 +1063,37 @@ const Settings = (() => {
         });
     }
 
+    /** Reads the stored settings, trying again if the storage is not up yet. */
+    async function readStored() {
+        for (const wait of [100, 400]) {
+            try {
+                return await storageRead();
+            } catch (error) {
+                console.warn("Could not read settings, trying again:", error);
+                await new Promise((resolve) => setTimeout(resolve, wait));
+            }
+        }
+        return storageRead();
+    }
+
     async function load() {
         try {
-            const stored = await storageRead();
+            const stored = await readStored();
             if (stored) {
                 const adopted = await adoptLegacyWallpaper(stored);
                 state = sanitize(adopted);
                 // Only write back if the picture actually moved.
-                if (adopted !== stored) await storageWrite(state);
+                if (adopted !== stored) {
+                    await storageWrite(state).catch((error) =>
+                        console.error("Could not save the moved wallpaper:", error),
+                    );
+                }
             }
+            status = "loaded";
         } catch (error) {
-            console.error("Could not read settings, using defaults:", error);
+            // Unless another tab's change already brought the settings along.
+            if (status === "loading") status = "failed";
+            console.error("Could not read settings, showing defaults:", error);
         }
         await apply();
         notify();
@@ -1072,24 +1110,31 @@ const Settings = (() => {
         // drag began, so a change that is exactly something this tab has already
         // written is an echo of our own and is dropped.
         //
-        // Another tab writing the very same settings is ignored too, which costs
-        // nothing: this tab already holds that state and has already drawn it.
-        const mine = new Set();
-        const remember = (value) => {
-            mine.add(JSON.stringify(value));
+        // Each write is matched by one event, so an echo is crossed off once it
+        // has been heard. Otherwise another tab going back to settings this tab
+        // once wrote, as a reset does, would be mistaken for an echo too.
+        const mine = new Map();
+        const cross = (key) => {
+            const count = mine.get(key) ?? 0;
+            if (count > 1) mine.set(key, count - 1);
+            else mine.delete(key);
+            return count > 0;
+        };
+        onWrite = (value) => {
+            const key = JSON.stringify(value);
+            mine.set(key, (mine.get(key) ?? 0) + 1);
             // Only the last few are needed: an echo follows its own write
             // closely, and this is not a history of everything ever saved.
-            while (mine.size > 24) {
-                mine.delete(mine.values().next().value);
-            }
+            while (mine.size > 24) mine.delete(mine.keys().next().value);
+            return () => cross(key);
         };
-        onWrite = remember;
         browser.storage.onChanged.addListener((changes, area) => {
             if (area !== "local" || !changes[SETTINGS_KEY]) return;
             const next = changes[SETTINGS_KEY].newValue;
-            if (!next) return;
-            if (mine.has(JSON.stringify(next))) return;
-            state = sanitize(next);
+            if (next && cross(JSON.stringify(next))) return;
+            // Nothing stored any more means the defaults, not "no change".
+            state = sanitize(next ?? DEFAULTS);
+            status = "loaded";
             apply().then(notify);
         });
     }
@@ -1158,37 +1203,32 @@ const Settings = (() => {
             return commit(patch);
         },
         async reset({ undoable = false } = {}) {
-            state = sanitize(DEFAULTS);
-            onWrite?.(state);
-            await storageClear();
+            // The defaults are written rather than the key removed, so other
+            // open tabs take the reset over like any other change.
+            await save(sanitize(DEFAULTS));
             // A reset is meant to be a clean slate, so every picture goes with
             // it. Applying a preset is the way to set one aside instead. An
             // undoable reset defers that sweep for the undo window, so Undo
             // still has the files to point at.
             if (undoable) await retireUnusedImages();
             else await collectUnusedImages();
-            if (wallpaperObjectUrl) {
-                URL.revokeObjectURL(wallpaperObjectUrl);
-                wallpaperObjectUrl = null;
-            }
-            await apply();
-            notify();
             return state;
         },
         exportJson() {
             return JSON.stringify(state, null, 4);
         },
-        async importJson(text) {
+        async importJson(text, { undoable = false } = {}) {
             const parsed = JSON.parse(text);
-            state = sanitize(parsed);
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
+            if (!looksLikeSettings(parsed)) {
+                throw new Error("That is not a startpage settings file.");
+            }
+            await save(sanitize(parsed));
             // An export carries no pictures, so a file that came from another
             // browser leaves the library here to be cleaned out rather than
-            // sitting on disk for ever.
-            await collectUnusedImages();
+            // sitting on disk for ever. With an Undo on offer that waits, so
+            // the undo still has the files to point at.
+            if (undoable) await retireUnusedImages();
+            else await collectUnusedImages();
             return state;
         },
         // --- wallpaper helpers ---
@@ -1209,6 +1249,7 @@ const Settings = (() => {
             if (!file.type.startsWith("image/")) {
                 throw new Error("That file is not an image.");
             }
+            await ensureLoaded();
             const picture = await shrinkImage(file);
             const previous = state.wallpaper.image;
             const image = newImageId();
@@ -1219,28 +1260,16 @@ const Settings = (() => {
                 picture === file
                     ? null
                     : { image, from: file.size, to: picture.size };
-            state = sanitize(
-                merge(state, {
-                    wallpaper: { mode: "image", image, lastImage: image },
-                }),
-            );
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
+            await commit({
+                wallpaper: { mode: "image", image, lastImage: image },
+            });
             await collectImage(previous);
         },
         async useWallpaperUrl(url) {
             const normalized = normalizeUrl(url);
             if (!normalized) throw new Error("That does not look like a URL.");
             const previous = state.wallpaper.image;
-            state = sanitize(
-                merge(state, { wallpaper: { mode: "url", url: normalized } }),
-            );
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
+            await commit({ wallpaper: { mode: "url", url: normalized } });
             await collectImage(previous);
         },
         /**
@@ -1250,21 +1279,15 @@ const Settings = (() => {
          */
         async clearWallpaper({ undoable = false } = {}) {
             const previous = state.wallpaper.image;
-            state = sanitize(
-                merge(state, {
-                    wallpaper: {
-                        mode: "none",
-                        image: "",
-                        lastImage: "",
-                        url: "",
-                        gradient: "",
-                    },
-                }),
-            );
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
+            await commit({
+                wallpaper: {
+                    mode: "none",
+                    image: "",
+                    lastImage: "",
+                    url: "",
+                    gradient: "",
+                },
+            });
             if (wallpaperObjectUrl) {
                 URL.revokeObjectURL(wallpaperObjectUrl);
                 wallpaperObjectUrl = null;
@@ -1280,17 +1303,13 @@ const Settings = (() => {
         async restoreWallpaper() {
             const image = state.wallpaper.lastImage;
             if (!image) throw new Error("There is no image to bring back.");
-            state = sanitize(merge(state, { wallpaper: { mode: "image", image } }));
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
+            await commit({ wallpaper: { mode: "image", image } });
         },
         // --- presets ---
         /**
-         * Saves the look on screen as a preset: the six colours, how much the
-         * panel shows through, and the background. Everything else you have set
-         * up, fonts and bookmarks included, is left as it is.
+         * Saves the look on screen as a preset: the whole theme (colours, font,
+         * sizes, greeting), the panel, the layout and the background. Bookmarks
+         * and widgets are not part of it.
          */
         async savePreset(name) {
             if (state.presets.length >= MAX_PRESETS) {
@@ -1345,9 +1364,8 @@ const Settings = (() => {
             else await collectImage(forgotten);
         },
         /**
-         * Applies a preset: every colour, the panel and the background it was
-         * saved with, so the two can never drift apart. Anything a preset does
-         * not mention, such as the font sizes or the bookmarks, is left alone.
+         * Applies a preset: the whole look it was saved with. Bookmarks and
+         * widgets are not part of one and are left alone.
          *
          * Your own picture is only set aside, never deleted, and the wallpaper
          * tab can still bring it back. A preset whose picture is not in the
@@ -1385,12 +1403,7 @@ const Settings = (() => {
          * an undo points at again is left alone by it.
          */
         async applyUndo(snapshot) {
-            state = sanitize(merge(state, snapshot));
-            onWrite?.(state);
-            await storageWrite(state);
-            await apply();
-            notify();
-            return state;
+            return commit(snapshot);
         },
         /**
          * Sweeps the pictures an undoable deletion set aside, once its undo

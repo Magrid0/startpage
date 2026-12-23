@@ -35,30 +35,87 @@ async function weatherCoordinates() {
             (result) => result.name.toLowerCase() === city.toLowerCase(),
         ) ?? results[0];
 
-    // Remember it so the next page load skips the lookup.
-    await Settings.set({
-        widgets: {
-            weather: { city: match.name, lat: match.lat, lon: match.lon },
-        },
-    });
+    // Remember it so the next page load skips the lookup. Failing to is no
+    // reason to go without the weather.
+    try {
+        await Settings.set({
+            widgets: {
+                weather: { city: match.name, lat: match.lat, lon: match.lon },
+            },
+        });
+    } catch (error) {
+        console.warn("Could not remember the city:", error);
+    }
 
     return { lat: match.lat, lon: match.lon };
 }
 
-async function updateWeatherWidget() {
-    if (!weatherSettings().enabled) return;
+// --- fetching, at most once every ten minutes -------------------------------
+// Every tab shares one copy of the last answer in localStorage, so opening a
+// new tab does not ask again for weather that is a minute old.
+
+const WEATHER_FRESH_MS = 10 * 60 * 1000;
+// How old an answer may be and still stand in for one that failed to arrive.
+const WEATHER_STALE_MS = 60 * 60 * 1000;
+
+function readWeatherCache(kind, url) {
+    try {
+        const cached = JSON.parse(localStorage.getItem(`startpage.${kind}`));
+        // An answer for another city or key is no answer, and neither is one
+        // from the future, which only means the clock has been set back.
+        const usable = cached?.url === url && cached.at <= Date.now();
+        return usable ? cached : null;
+    } catch {
+        return null;
+    }
+}
+
+/** One OpenWeatherMap answer and when it was fetched. `kind` is the endpoint. */
+async function fetchWeather(kind, { lat, lon }) {
+    const { apiKey } = weatherSettings();
+    const url = `https://api.openweathermap.org/data/2.5/${kind}?lat=${lat}&lon=${lon}&appid=${encodeURIComponent(apiKey)}&units=metric`;
+
+    const cached = readWeatherCache(kind, url);
+    const age = cached ? Date.now() - cached.at : Infinity;
+    if (age < WEATHER_FRESH_MS) return cached;
 
     try {
-        const { lat, lon } = await weatherCoordinates();
-        const { apiKey } = weatherSettings();
-
-        const url = `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${apiKey}&units=metric`;
-
         const data = await fetch(url).then((response) => response.json());
-
-        if (data.cod && data.cod !== 200) {
+        // A number from one endpoint and a string from the other.
+        if (String(data.cod) !== "200") {
             throw new Error(data.message || "Weather unavailable");
         }
+        const answer = { url, at: Date.now(), data };
+        try {
+            localStorage.setItem(`startpage.${kind}`, JSON.stringify(answer));
+        } catch {
+            // No room, or storage is blocked: the next tab asks again.
+        }
+        return answer;
+    } catch (error) {
+        // A dropped connection is no reason to blank weather that still holds.
+        if (age < WEATHER_STALE_MS) return cached;
+        throw error;
+    }
+}
+
+// Which update is the current one: an answer that arrives after a newer update
+// has started, for another city say, is not drawn over it.
+let weatherRun = 0;
+// When the weather on screen was fetched, 0 if some of it is missing.
+let weatherShownAt = 0;
+
+async function updateWeatherWidget() {
+    const run = ++weatherRun;
+    if (!weatherSettings().enabled) return;
+
+    let place;
+    let shownAt = 0;
+    try {
+        place = await weatherCoordinates();
+        if (run !== weatherRun) return;
+        const { at, data } = await fetchWeather("weather", place);
+        if (run !== weatherRun) return;
 
         const temp = Math.round(data.main.temp);
         const icon = data.weather[0].icon;
@@ -70,13 +127,23 @@ async function updateWeatherWidget() {
         document.getElementById("weather-icon").src =
             `https://openweathermap.org/img/wn/${icon}.png`;
         document.getElementById("weather-icon").alt = description;
+        shownAt = at;
     } catch (err) {
+        if (run !== weatherRun) return;
         document.getElementById("weather-location").textContent =
             "Weather unavailable";
         console.error("Weather error:", err);
     }
 
-    await updateWeatherForecast();
+    const forecastAt = await updateWeatherForecast(place, run);
+    if (run === weatherRun) weatherShownAt = Math.min(shownAt, forecastAt);
+}
+
+/** Brings a tab that has been left open up to date, once it is being looked at. */
+function refreshWeather() {
+    if (document.hidden) return;
+    if (Date.now() - weatherShownAt < WEATHER_FRESH_MS) return;
+    updateWeatherWidget();
 }
 
 // --- opt-in forecast --------------------------------------------------------
@@ -151,38 +218,39 @@ function dayForecast(steps, timezone) {
  * Draws the opt-in forecast under the current weather. "off" (the default)
  * does nothing at all, so a tab that never asks for it never calls the
  * forecast API. Errors just hide the row; they must not disturb the current
- * conditions already on screen.
+ * conditions already on screen. Returns when the forecast was fetched, or 0 if
+ * it could not be.
  */
-async function updateWeatherForecast() {
+async function updateWeatherForecast(place, run) {
     const mode = weatherSettings().forecast;
     const host = document.getElementById("weather-forecast");
-    if (!host) return;
+    if (!host) return Infinity;
 
     if (mode === "off") {
         host.hidden = true;
         host.replaceChildren();
-        return;
+        return Infinity;
     }
 
     try {
-        const { lat, lon } = await weatherCoordinates();
-        const { apiKey } = weatherSettings();
-        const url = `https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lon}&appid=${apiKey}&units=metric`;
-        const data = await fetch(url).then((response) => response.json());
-        if (data.cod && data.cod !== "200") throw new Error("Forecast unavailable");
-        // The setting may have moved on while the request was out; a stale
+        if (!place) throw new Error("The city is not known");
+        const { at, data } = await fetchWeather("forecast", place);
+        // The settings may have moved on while the request was out; a stale
         // answer must not re-draw a row the user just turned off.
-        if (weatherSettings().forecast !== mode) return;
+        if (run !== weatherRun) return 0;
 
         const steps = data.list ?? [];
         const timezone = data.city?.timezone ?? 0;
         const cells = mode === "hours" ? hourForecast(steps, timezone) : dayForecast(steps, timezone);
         host.replaceChildren(...cells);
         host.hidden = false;
+        return at;
     } catch (err) {
+        if (run !== weatherRun) return 0;
         console.warn("Forecast error:", err);
         host.hidden = true;
         host.replaceChildren();
+        return 0;
     }
 }
 
@@ -194,6 +262,9 @@ Settings.ready.then(() => {
     lastWeatherState = weatherFingerprint(Settings.get());
     updateWeatherVisibility();
     updateWeatherWidget();
+    // Both only look at the time unless the weather on screen is due.
+    setInterval(refreshWeather, 60000);
+    document.addEventListener("visibilitychange", refreshWeather);
 });
 
 Settings.subscribe((state) => {

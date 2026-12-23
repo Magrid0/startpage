@@ -21,8 +21,8 @@ survive extension updates.
 | Appearance | Colours for text, category titles, bookmarks (normal, hover, visited) and the clock/weather widgets. Font family and sizes. Panel opacity and backdrop blur. Layout: columns, spacing, category width, panel width, corner rounding. Your name and the greeting wording. |
 | Wallpaper | Pick a local image or use an image URL, and remove it again. A picture over 2 MB is made smaller to fit the screen, and the tab says so. A picked image that something else has replaced can be brought back with one button. A slider darkens the wallpaper behind the text. |
 | Widgets | Show/hide the clock and the weather, 12/24 hour format, extra time zones and a date format for the clock, the weather city and OpenWeatherMap API key, and an opt-in forecast under the weather. |
-| Bookmarks | Add, rename, delete, reorder and edit categories and bookmarks. Drag to reorder, or use the arrow buttons. Dropping a bookmark on another category moves it. The editor points out what needs a second look: a bookmark with no address or no name, two that share an address, a category that holds nothing. An address typed without a scheme grows one automatically, and the hint says what it became. |
-| Data | Export/import the whole configuration as JSON, or reset to defaults. A reset and every other destructive action offer an Undo in the toast for a few seconds, so nothing is gone until you let it be. |
+| Bookmarks | Add, rename, delete, reorder and edit categories and bookmarks. Drag to reorder, or use the arrow buttons. Dropping a bookmark on another category moves it. The editor points out what needs a second look: a bookmark with no address or no name, two that share an address, a category that holds nothing. An address typed without a scheme grows one automatically (`http://` for a host on your own network, `https://` for the rest), and the hint says what it became. |
+| Data | Export/import the whole configuration as JSON, or reset to defaults. A reset, an import and every other destructive action offer an Undo in the toast for a few seconds, so nothing is gone until you let it be. |
 
 Colours, blur, opacity and font sizes apply live, so you can see the effect
 while the menu is open.
@@ -56,9 +56,10 @@ card is the rename, so there is no dialog to keep in step with the gallery.
 Deleting a card is not final either: the toast carries an Undo for a few
 seconds, and both the card and the look it brought with it come straight back.
 
-A preset captures the colours, the panel and the background, and deliberately
-nothing else. Your fonts, sizes, greeting and bookmarks are not part of one and
-are left alone, so a look can never drag your page out of shape.
+A preset captures the whole look: the colours, the font and sizes, your name and
+the greeting, the panel, the layout and the background. Applying one replaces all
+of those, so a look always comes back exactly as you saved it. Your bookmarks and
+widgets are not part of one and are left alone.
 
 **One picture, however many looks want it.** Every image you pick goes into a
 library in IndexedDB under an id of its own, and a preset points at that id
@@ -78,9 +79,9 @@ A picture preset copied from another browser has no file here, so that card says
 so and keeps the background you already have rather than blanking the page.
 
 Presets are stored in the settings JSON and travel with an export. The
-pictures do not: an export carries the colours, the panel and *which* image each
-preset used, and importing it on another browser leaves the cards marked as
-missing their picture rather than failing.
+pictures do not: an export carries the look and *which* image each preset used,
+and importing it on another browser leaves the cards marked as missing their
+picture rather than failing.
 
 ## Layout
 
@@ -185,6 +186,10 @@ almost nothing. The things it deliberately does not do:
   page's style for nothing. One change is now one write.
 - **The picture is not read out of storage for an unrelated change.** Dragging a
   slider does not go back to IndexedDB for a wallpaper that has not moved.
+- **The weather is not fetched on every new tab.** The last answer is kept for ten
+  minutes and shared by every tab. A tab left open asks again once that is up, and
+  only while you are looking at it. If a refresh fails, the last answer stays for
+  up to an hour.
 - **The clock wakes up once a minute, not once a second.** It formats with
   built-once `Intl` formatters, and only writes text that changed. A tab left
   open overnight pays 7 ms of main thread for the clock instead of 196 ms.
@@ -195,7 +200,7 @@ document and reading the settings, both of which are already about as small as
 they can be: moving the settings markup out of `index.html` into a file fetched
 on first use was measured at 0 ms, so that is not done.
 
-## The wallpaper is on screen before the first paint
+## Your look is on screen before the first paint
 
 A new tab used to open on a frame of flat colour. The stylesheet's `--wallpaper`
 is a transparent layer until the settings and the picture come back from
@@ -210,10 +215,13 @@ enough that the browser decodes it while it paints, so the first paint is the
 wallpaper.
 
 The cache is a copy, not the store — the picture itself still lives in
-IndexedDB, and the cache is rewritten every time the wallpaper changes and
+IndexedDB, and the cache is rewritten only when the wallpaper changes and
 dropped when it is not a picture any more (a URL, a gradient, or none). If it
 is missing or storage is blocked, the picture still arrives the ordinary way,
 one frame later.
+
+The colours, font, sizes, panel and layout are cached next to it as the CSS
+variables they end up as, so the text does not open in the default look either.
 
 Measured over a cold start with the real extension loaded, the flat frame went
 from about 17 ms to about 2 ms, and the first paint was the wallpaper on every
@@ -233,7 +241,7 @@ Files:
 
 | File | Role |
 | --- | --- |
-| `boot.js` | Reads the cached wallpaper while the page is still parsing, so the first paint is the wallpaper. |
+| `boot.js` | Reads the cached wallpaper and look while the page is still parsing, so the first paint is already yours. |
 | `settings.js` | Settings schema, defaults, persistence, wallpaper storage, applying values as CSS variables. |
 | `settings-ui.js` | The settings menu: forms, preset buttons, bookmark editor, import/export. |
 | `bookmarks.js` | Bookmark model and rendering of the categories. |

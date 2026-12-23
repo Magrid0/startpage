@@ -58,11 +58,15 @@ body {
     flex-direction: row;
     column-gap: 80px;
     justify-content: center;
-    align-items: center;
+    align-items: flex-start;
     width: 75%;
 }
 
 .content-wrapper {
+    /* Centres the panel while it fits. Unlike align-items: center, a panel
+       taller than the window starts at the top, where it can be scrolled to,
+       instead of running off it. */
+    margin-block: auto;
     display: flex;
     flex-direction: row;
     background-color: rgba(0, 0, 0, var(--panel-opacity));

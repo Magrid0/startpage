@@ -34,13 +34,18 @@ const SettingsUI = (() => {
         return patch;
     }
 
-    /** Runs a settings mutation, reporting failures as a toast. */
+    /**
+     * Runs a settings mutation, reporting failures as a toast. Resolves to
+     * whether it worked, so a caller only announces what really happened.
+     */
     async function mutate(action) {
         selfChange = true;
         try {
             await action();
+            return true;
         } catch (error) {
             toast(error.message || String(error), true);
+            return false;
         } finally {
             selfChange = false;
         }
@@ -104,20 +109,11 @@ const SettingsUI = (() => {
      * failed, and the caller's "deleted" message is not shown.
      */
     async function deleteWithUndo(snapshot, message, action, rerender) {
-        let ok = false;
-        await mutate(async () => {
-            try {
-                await action();
-                ok = true;
-            } catch (error) {
-                ok = false;
-                throw error;
-            }
-        });
-        if (!ok) return false;
+        if (!(await mutate(action))) return false;
         if (rerender) await rerender();
         toast(message, false, () => {
-            mutate(() => Settings.applyUndo(snapshot)).then(() => {
+            mutate(() => Settings.applyUndo(snapshot)).then((ok) => {
+                if (!ok) return;
                 rerender?.();
                 toast("Undone.");
             });
@@ -247,8 +243,10 @@ const SettingsUI = (() => {
     }
 
     function close() {
-        els.overlay.hidden = true;
+        // Focus moves first: leaving a field is what commits a half-finished
+        // edit, and edits only count while the menu is open. See bindModal.
         els.button.focus();
+        els.overlay.hidden = true;
     }
 
     function toggle() {
@@ -267,6 +265,22 @@ const SettingsUI = (() => {
     }
 
     function bindModal() {
+        // Restoring a session, Firefox puts back the form values it saved and
+        // fires an event for each, as if you had typed them. In a tab whose menu
+        // was never opened those values are only the markup's (a slider with no
+        // value sits at its midpoint), and they were being saved over the real
+        // look at every start. Nobody can edit a closed menu, so nothing is heard
+        // from one.
+        for (const type of ["input", "change"]) {
+            els.overlay.addEventListener(
+                type,
+                (event) => {
+                    if (!isOpen()) event.stopPropagation();
+                },
+                true,
+            );
+        }
+
         els.button.addEventListener("click", toggle);
         els.close.addEventListener("click", close);
         els.tabs.addEventListener("click", (event) => {
@@ -507,7 +521,7 @@ const SettingsUI = (() => {
         els.presetSave?.addEventListener("click", async () => {
             const typed = els.presetName.value;
             const name = typed.trim() || "My look";
-            await mutate(() => Settings.savePreset(name));
+            if (!(await mutate(() => Settings.savePreset(name)))) return;
             els.presetName.value = "";
             await renderGallery();
             toast(`Saved as ${name}.`);
@@ -521,13 +535,13 @@ const SettingsUI = (() => {
             if (!preset) return;
 
             if (button.dataset.action === "use") {
-                await mutate(() => Settings.applyPreset(preset));
+                if (!(await mutate(() => Settings.applyPreset(preset)))) return;
                 fillInputs();
                 refreshWallpaperInfo();
                 await renderGallery();
                 toast(`${preset.name} applied.`);
             } else if (button.dataset.action === "update") {
-                await mutate(() => Settings.updatePreset(index));
+                if (!(await mutate(() => Settings.updatePreset(index)))) return;
                 await renderGallery();
                 toast(`${preset.name} updated.`);
             } else if (button.dataset.action === "delete") {
@@ -638,13 +652,17 @@ const SettingsUI = (() => {
                 ) ?? results[0];
 
             els.weatherCity.value = match.name;
-            await mutate(() =>
+            const saved = await mutate(() =>
                 Settings.set({
                     widgets: {
                         weather: { city: match.name, lat: match.lat, lon: match.lon },
                     },
                 }),
             );
+            if (!saved) {
+                weatherStatus("The city could not be saved.", true);
+                return;
+            }
             weatherStatus(`Weather city set to ${match.name}.`);
         } catch (error) {
             weatherStatus(error.message, true);
@@ -740,11 +758,9 @@ const SettingsUI = (() => {
         schemeHint.hidden = true;
         url.addEventListener("input", () => {
             const typed = url.value.trim();
-            const willNormalize =
-                Boolean(typed) && !/^[a-z][a-z0-9+.-]*:/i.test(typed);
-            schemeHint.hidden = !willNormalize;
-            schemeHint.textContent =
-                `No scheme — saved as https://${typed.replace(/^\/+/, "")}`;
+            const saved = withScheme(typed);
+            schemeHint.hidden = saved === typed;
+            schemeHint.textContent = `No scheme — saved as ${saved}`;
         });
 
         const issues = found.filter(
@@ -1217,64 +1233,62 @@ const SettingsUI = (() => {
             dataJsonDirty = true;
         });
 
-        // Anything that replaces the whole settings object repaints the form.
+        // Anything that replaces the whole settings object repaints the menu.
         const afterFullReload = async (message) => {
             dataJsonDirty = false;
             fillInputs();
             refreshJson();
             refreshWallpaperInfo();
             renderEditor();
+            renderZones();
+            renderGallery();
             status(message);
+        };
+
+        /**
+         * Runs something that replaces every setting at once, and offers to
+         * undo it: the way back from a reset, or from importing the wrong file.
+         */
+        const replaceAll = async (action, message) => {
+            const snapshot = deepCopy(Settings.get());
+            if (!(await mutate(action))) return;
+            await afterFullReload(message);
+            toast(
+                message,
+                false,
+                async () => {
+                    if (await mutate(() => Settings.applyUndo(snapshot))) {
+                        await afterFullReload("Undone — everything is back.");
+                    }
+                },
+                () => Settings.flushPending(),
+            );
         };
 
         els.dataImport.addEventListener("change", async (event) => {
             const file = event.target.files?.[0];
             event.target.value = "";
             if (!file) return;
-            let imported = false;
-            await mutate(async () => {
-                dataJsonDirty = false;
-                await Settings.importJson(await file.text());
-                imported = true;
-            });
-            if (imported) await afterFullReload(`Imported ${file.name}.`);
-        });
-
-        els.dataApply.addEventListener("click", async () => {
-            let applied = false;
-            await mutate(async () => {
-                await Settings.importJson(els.dataJson.value);
-                applied = true;
-            });
-            if (applied) await afterFullReload("Applied.");
-        });
-
-        els.dataReset.addEventListener("click", async () => {
-            const snapshot = deepCopy(Settings.get());
-            let ok = false;
-            await mutate(async () => {
-                dataJsonDirty = false;
-                try {
-                    await Settings.reset({ undoable: true });
-                    ok = true;
-                } catch (error) {
-                    ok = false;
-                    throw error;
-                }
-            });
-            if (!ok) return;
-            await afterFullReload("Reset to defaults.");
-            toast(
-                "Reset to defaults.",
-                false,
-                () => {
-                    mutate(() => Settings.applyUndo(snapshot)).then(() =>
-                        afterFullReload("Undone — everything is back."),
-                    );
-                },
-                () => Settings.flushPending(),
+            await replaceAll(
+                async () =>
+                    Settings.importJson(await file.text(), { undoable: true }),
+                `Imported ${file.name}.`,
             );
         });
+
+        els.dataApply.addEventListener("click", () =>
+            replaceAll(
+                () => Settings.importJson(els.dataJson.value, { undoable: true }),
+                "Applied.",
+            ),
+        );
+
+        els.dataReset.addEventListener("click", () =>
+            replaceAll(
+                () => Settings.reset({ undoable: true }),
+                "Reset to defaults.",
+            ),
+        );
     }
 
     // --- init --------------------------------------------------------------
